@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent
 PRIMARY_METHODS = ("head", "full", "lora_r8")
 PRIMARY_EPOCHS = (4, 12)
 PRIMARY_SEEDS = (42, 123, 456)
+MRPC_SUPPORT = (129, 279)
+PAWS_SUPPORT = (4464, 3536)
 REPORT_METRICS = ("accuracy", "binary_f1", "balanced_accuracy", "mcc", "negative_recall", "positive_recall")
 FORBIDDEN_SUFFIXES = {".safetensors", ".bin", ".pt", ".pth", ".parquet", ".npz"}
 ABSOLUTE_PATH = re.compile(
@@ -35,15 +37,57 @@ def load(relative: str):
     return json.loads((ROOT / relative).read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
+# Names are the keys in the public analysis. Left minus right, matched by training seed.
+MRPC_COMPARISONS = {
+    f"{method}_e12_minus_e4": ((method, 12), (method, 4)) for method in PRIMARY_METHODS
+}
+MRPC_COMPARISONS.update({
+    f"{left}_minus_{right}-e{epochs}": ((left, epochs), (right, epochs))
+    for epochs in PRIMARY_EPOCHS
+    for left, right in (("lora_r8", "full"), ("full", "head"), ("lora_r8", "head"))
+})
+
+
+def scores_from_counts(matrix, support):
+    """Rows are true class 0 and 1. Keep the original zero-denominator MCC convention."""
+    if (not isinstance(matrix, list) or len(matrix) != 2
+            or any(not isinstance(row, list) or len(row) != 2 for row in matrix)
+            or any(type(x) is not int or x < 0 for row in matrix for x in row)):
+        raise ValueError("confusion_matrix must contain two rows of two nonnegative integers")
+    if tuple(map(sum, matrix)) != support:
+        raise ValueError(f"confusion_matrix class counts differ from {support}")
+    (tn, fp), (fn, tp) = matrix
+    negatives, positives = support
+    n = negatives + positives
+    denominator = math.sqrt((tp + fp) * positives * negatives * (tn + fn))
+    return {
+        "accuracy": (tn + tp) / n,
+        "binary_f1": 2 * tp / (2 * tp + fp + fn),
+        "balanced_accuracy": (tn / negatives + tp / positives) / 2,
+        "mcc": (tp * tn - fp * fn) / denominator if denominator else 0.0,
+        "negative_recall": tn / negatives,
+        "positive_recall": tp / positives,
+        "predicted_positive_rate": (tp + fp) / n,
+    }
+
+
+def check_counts(metrics, support, label, errors):
+    try:
+        scores = scores_from_counts(metrics.get("confusion_matrix"), support)
+    except ValueError as exc:
+        errors.append(f"{label}: {exc}")
+        return
+    for key in REPORT_METRICS:
+        value = metrics.get(key)
+        if type(value) not in (int, float) or not -1 <= value <= 1:
+            errors.append(f"{label} invalid {key}")
+        else:
+            close(value, scores[key], f"{label} {key} vs confusion_matrix", errors)
+
+
 def check_paired_coverage(pairs, valid_scores, errors):
-    comparisons = [
-        (f"{method}_e12_minus_e4", (method, 12), (method, 4)) for method in PRIMARY_METHODS
-    ] + [
-        (f"lora_r8_minus_full-e{epochs}", ("lora_r8", epochs), ("full", epochs))
-        for epochs in PRIMARY_EPOCHS
-    ]
     groups = []
-    for name, left, right in comparisons:
+    for name, (left, right) in MRPC_COMPARISONS.items():
         before = len(errors)
         rows = pairs.get(name) if isinstance(pairs, dict) else None
         if not isinstance(rows, dict):
@@ -53,14 +97,19 @@ def check_paired_coverage(pairs, valid_scores, errors):
         verified = []
         for seed in PRIMARY_SEEDS:
             row = rows.get(str(seed))
-            metric = row.get("binary_f1") if isinstance(row, dict) else None
-            difference = metric.get("observed_difference") if isinstance(metric, dict) else None
-            scores = [valid_scores.get(key, {}).get(seed, {}).get("binary_f1") for key in (left, right)]
-            if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in scores):
-                errors.append(f"{name} seed {seed} missing valid paired validation F1 inputs")
-            elif type(difference) not in (int, float) or not -1 <= difference <= 1:
-                errors.append(f"{name} seed {seed} missing or invalid observed F1 difference")
-            elif close(difference, scores[0] - scores[1], f"{name} seed {seed} observed F1 difference", errors):
+            start = len(errors)
+            for key in REPORT_METRICS:
+                field = row.get(key) if isinstance(row, dict) else None
+                difference = field.get("observed_difference") if isinstance(field, dict) else None
+                scores = [valid_scores.get(group, {}).get(seed, {}).get(key) for group in (left, right)]
+                label = f"{name} seed {seed} observed {key} difference"
+                if any(type(x) not in (int, float) or not -1 <= x <= 1 for x in scores):
+                    errors.append(f"{label} missing valid paired validation inputs")
+                elif type(difference) not in (int, float) or not -2 <= difference <= 2:
+                    errors.append(f"{label} missing or invalid")
+                else:
+                    close(difference, scores[0] - scores[1], label, errors)
+            if len(errors) == start:
                 verified.append(seed)
         groups.append({
             "comparison": name, "verified_seeds": verified,
@@ -136,6 +185,8 @@ def check_paws_coverage(paws, errors: list[str], *, verify_archive=True) -> list
         else:
             errors.append(f"unexpected PAWS analysis run: {name!r}")
     if verify_archive:
+        locks = index_runs(read_artifact("evidence/stress/locked_model_selection.json", errors),
+                           "run", by_name, "PAWS checkpoint lock", errors)
         expected_files = {f"{name}-summary.json" for name in by_name}
         for path in sorted((ROOT / "evidence/stress").glob("*-summary.json")):
             if path.name not in expected_files:
@@ -166,20 +217,29 @@ def check_paws_coverage(paws, errors: list[str], *, verify_archive=True) -> list
                     errors.append(f"PAWS stress summary test split or row count differs: {name}")
                 if summary.get("status") != "COMPLETE" or summary.get("no_paws_training") is not True:
                     errors.append(f"PAWS stress summary incomplete or training exclusion missing: {name}")
+                source = read_artifact(f"evidence/runs/{name}/summary.json", errors)
+                lock = locks.get(name, {})
+                digest = source.get("best_checkpoint_sha256") if isinstance(source, dict) else None
+                if (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                        or (lock.get("method"), lock.get("seed")) != (method, seed)
+                        or any(item.get("checkpoint_sha256") != digest or
+                               item.get("selected_mrpc_dev_epoch") != source.get("selected_epoch")
+                               for item in (lock, summary))):
+                    errors.append(f"{name} PAWS checkpoint lock disagrees with MRPC selection")
                 archived = summary.get("metrics")
                 if not isinstance(archived, dict):
                     errors.append(f"missing PAWS stress summary metrics: {name}")
                     continue
-            else:
-                checks = record.get("checks")
-                if (not isinstance(checks, dict) or checks.get("rows") != 8000
-                        or checks.get("expected_rows") != 8000 or checks.get("no_training_declared") is not True
-                        or checks.get("checkpoint_locked_selection") is not True):
-                    errors.append(f"incomplete PAWS analysis checks: {name}")
+            checks = record.get("checks")
+            if (not isinstance(checks, dict) or checks.get("rows") != 8000
+                    or checks.get("expected_rows") != 8000 or checks.get("no_training_declared") is not True
+                    or checks.get("checkpoint_locked_selection") is not True):
+                errors.append(f"incomplete PAWS analysis checks: {name}")
             reported = record.get("metrics")
             if not isinstance(reported, dict):
                 errors.append(f"missing PAWS metrics: {name}")
                 continue
+            check_counts(reported, PAWS_SUPPORT, f"{name} PAWS", errors)
             if record.get("passed") is not True or reported.get("n") != 8000:
                 errors.append(f"PAWS analysis run did not pass or test row count differs: {name}")
             for metric in REPORT_METRICS:
@@ -253,7 +313,11 @@ def check_run(name, config, record, summary, errors):
     selection = record.get("selection_check")
     if not isinstance(selection, dict) or selection.get("history_epochs") != expected_epochs:
         errors.append(f"{name} incomplete or incorrect epoch history (expected 1 through {epochs})")
-    if (summary.get("selected_epoch") not in expected_epochs
+    elif (selection.get("matches") is not True
+          or selection.get("selected_epoch_reported") != summary.get("selected_epoch")
+          or selection.get("selected_epoch_recomputed") != summary.get("selected_epoch")):
+        errors.append(f"{name} selection audit disagrees with selected epoch")
+    if (type(summary.get("selected_epoch")) is not int or summary.get("selected_epoch") not in expected_epochs
             or embedded.get("selected_epoch") != summary.get("selected_epoch")):
         errors.append(f"{name} invalid or inconsistent selected epoch")
     return len(errors) == before
@@ -272,6 +336,8 @@ def check_mrpc_splits(name, record, summary, errors):
         if not isinstance(reported, dict) or not isinstance(archived, dict):
             errors.append(f"{name} missing {split} metrics")
             continue
+        if split == "validation":
+            check_counts(reported, MRPC_SUPPORT, f"{name} validation", errors)
         for metric in ("binary_f1", "accuracy"):
             left, right = reported.get(metric), archived.get(metric)
             if any(type(v) not in (int, float) or not 0 <= v <= 1 for v in (left, right)):
@@ -281,6 +347,22 @@ def check_mrpc_splits(name, record, summary, errors):
         if len(errors) == before:
             splits[split] = reported
     return splits
+
+
+def check_selection(name, history, summary, errors):
+    """Replay the protocol tie-breaks using internal dev only."""
+    for row in history:
+        dev = row.get("dev")
+        if not isinstance(dev, dict) or any(
+                type(dev.get(k)) not in (int, float) or not 0 <= dev[k] <= 1
+                for k in ("binary_f1", "accuracy")):
+            errors.append(f"{name} invalid dev scores at epoch {row['epoch']}")
+            return False
+    best = max(history, key=lambda r: (r["dev"]["binary_f1"], r["dev"]["accuracy"], -r["epoch"]))
+    if summary.get("selected_epoch") != best["epoch"] or summary.get("selected_internal_dev") != best["dev"]:
+        errors.append(f"{name} selected checkpoint differs from dev winner at epoch {best['epoch']}")
+        return False
+    return True
 
 
 def check_mrpc_coverage(analysis, errors, *, verify_archive):
@@ -317,6 +399,8 @@ def check_mrpc_coverage(analysis, errors, *, verify_archive):
             if (not isinstance(history, list) or len(history) != epochs or
                     [r.get("epoch") for r in history if isinstance(r, dict)] != list(range(1, epochs + 1))):
                 errors.append(f"{name} incomplete or incorrect epoch history (expected 1 through {epochs})")
+                continue
+            if not check_selection(name, history, summary, errors):
                 continue
         if record is None:
             continue

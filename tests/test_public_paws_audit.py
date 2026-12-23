@@ -25,6 +25,7 @@ class PublicBundleAuditTest(unittest.TestCase):
             "evidence/runs/*/summary.json",
             "evidence/runs/*/history.json",
             "evidence/stress/*-summary.json",
+            "evidence/stress/locked_model_selection.json",
         ):
             for source in ROOT.glob(pattern):
                 dest = self.bundle / source.relative_to(ROOT)
@@ -196,6 +197,63 @@ class PublicBundleAuditTest(unittest.TestCase):
         group, = [row for row in coverage["paired_f1"] if row["comparison"] == comparison]
         self.assertEqual(group["status"], "INCOMPLETE")
         self.assertEqual(group["verified_seeds"], [42, 123])
+
+    def test_confusion_matrix_changed_without_changing_scores(self):
+        counts = self.by_name[self.run_name]["metrics"]["confusion_matrix"]
+        counts[0][0] += 1
+        counts[0][1] -= 1
+        self.assert_incomplete("PAWS-Wiki", "test", missing_seed=42)
+
+    def test_invalid_mrpc_matrix_blocks_comparison_before_creation(self):
+        row = next(r for r in self.analysis["records"] if r["name"] == self.run_name)
+        row["metrics"]["confusion_matrix"][1][0] = False
+        self.assert_incomplete("MRPC", "validation", missing_seed=42)
+        shutil.copyfile(ROOT / "compare_public.py", self.bundle / "compare_public.py")
+        output = self.bundle / "new.md"
+        result = subprocess.run(
+            [sys.executable, "-B", "compare_public.py", "--out", output], cwd=self.bundle,
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("confusion_matrix", result.stderr)
+        self.assertIn(self.run_name, result.stderr)
+        self.assertFalse(result.stdout)
+        self.assertFalse(output.exists())
+
+    def test_checkpoint_lock_must_match_training_summary_even_if_stress_agrees(self):
+        locks = self.bundle / "evidence/stress/locked_model_selection.json"
+        rows = json.loads(locks.read_bytes())
+        summary = self.bundle / "evidence/stress" / f"{self.run_name}-summary.json"
+        record = json.loads(summary.read_bytes())
+        lock = next(r for r in rows if r["run"] == self.run_name)
+        lock["checkpoint_sha256"] = record["checkpoint_sha256"] = "0" * 64
+        summary.write_text(json.dumps(record), encoding="utf-8")
+        locks.write_text(json.dumps(rows), encoding="utf-8")
+        self.assert_incomplete("PAWS-Wiki", "test", missing_seed=42)
+
+    def test_duplicate_checkpoint_lock(self):
+        path = self.bundle / "evidence/stress/locked_model_selection.json"
+        rows = json.loads(path.read_bytes())
+        rows.append(next(r for r in rows if r["run"] == self.run_name))
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        self.assert_incomplete("PAWS-Wiki", "test", missing_seed=42)
+
+    def test_stale_selection_status(self):
+        row = next(r for r in self.analysis["records"] if r["name"] == self.run_name)
+        row["selection_check"]["matches"] = False
+        self.assert_incomplete("MRPC", "validation", missing_seed=42)
+
+    def test_dev_winner_must_match_selected_epoch(self):
+        path = self.bundle / "evidence/runs" / self.run_name / "history.json"
+        rows = json.loads(path.read_bytes())
+        rows[0]["dev"]["binary_f1"] = 1.0
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        self.assert_incomplete("MRPC", "validation", missing_seed=42)
+
+    def test_non_f1_difference_in_head_comparison(self):
+        pairs = self.analysis["paired_seed_bootstrap_conditional"]
+        pairs["full_minus_head-e4"]["123"]["mcc"]["observed_difference"] = 0
+        self.assert_audit("full_minus_head-e4 seed 123 observed mcc difference")
 
     def test_stress_summary_split(self):
         path = self.bundle / "evidence/stress" / f"{self.run_name}-summary.json"

@@ -63,12 +63,20 @@ Each group requires one primary run per seed (42, 123, 456).
 | MRPC official validation | head, full, LoRA-r8 | 4, 12 | 408 rows per run, six per-seed metrics, their means and sample standard deviations |
 | PAWS-Wiki public test | full, LoRA-r8 | 12 | Six metrics per run against the named 8,000-row test summaries and both balanced-accuracy means |
 
-The two rank diagnostics and the deterministic repeat have separate run
-identities. The audit checks the epoch history of every scheduled run. It also
-checks the three same-seed F1 differences for each of the five paired
-comparisons printed in the report. A missing epoch, duplicate seed, or
-mismatched split makes coverage `INCOMPLETE` and the command exits nonzero.
-The affected groups list their verified seeds. No scores are imputed.
+The audit replays checkpoint selection for all 21 runs, including the two rank
+diagnostics and the deterministic repeat. It ranks internal development scores
+by F1, then accuracy, then earliest epoch. For the six stress runs, the MRPC
+winner, frozen selection record and PAWS summary must agree on the checkpoint
+digest and epoch.
+
+For the 18 primary validation results and six stress results, the audit rebuilds
+all six metrics from integer confusion matrices. It checks the class counts
+(129 negative and 279 positive on MRPC, 4,464 and 3,536 on PAWS). It also checks
+the observed same-seed differences for all nine MRPC comparisons across six
+metrics and three seeds. The published bootstrap intervals require row-level
+predictions to recompute. A missing epoch, duplicate seed or mismatched split
+makes coverage `INCOMPLETE` and the command exits nonzero. The affected groups
+list their verified seeds. No scores are imputed.
 
 The same verifier checks the corrected-tokenizer guards, publication
 exclusions, local paths, and Markdown links. `verify_public_source_replay.py` and
@@ -84,6 +92,40 @@ The detailed report is [reports/研究分析报告.md](reports/研究分析报�
 used to generate it are in [reports/analysis.json](reports/analysis.json), and
 the per-run aggregate records are under `evidence/`. The exact scope of
 publication-time source and input checks is in [REPRODUCTION_QA.md](REPRODUCTION_QA.md).
+
+### How much does one training seed change the comparison?
+
+After the quick audit, run the comparison from any clean checkout. It uses only
+the Python standard library. The first command prints Markdown. The second
+creates a new JSON file and refuses to overwrite an existing file.
+
+```bash
+python3 -B compare_public.py
+python3 -B compare_public.py --format json --out replay-comparison.json
+```
+
+The tool checks report coverage before writing anything. It derives each score
+from the published counts and subtracts the right method or budget from the
+left for the same seed. The four- and twelve-epoch schedules are separate runs.
+Dropping one matched seed at a time gives three two-seed means.
+
+| MRPC validation F1 | Mean difference | Lowest two-seed mean | Highest two-seed mean |
+|---|---:|---:|---:|
+| LoRA-r8 minus full, 12 epochs | −0.000715 | −0.001699 | +0.001015 |
+| LoRA-r8, 12 minus 4 epochs | +0.017748 | +0.013519 | +0.020311 |
+
+The first comparison changes sign depending on which seed is omitted. The
+second stays positive for these three omissions. These ranges describe
+sensitivity to the available seeds. They cannot establish equivalence or
+supply a confidence interval. The PAWS table shows why balanced accuracy
+matters here. Across six runs, 99.5750% to 99.9125% of predictions were positive.
+
+JSON includes the input analysis SHA-256, seed IDs, counts in
+`[[TN, FP], [FN, TP]]` order and seven scores per run (the six audited metrics
+plus predicted positive rate). Each comparison contains the two method means,
+the paired mean difference, sample SD of differences, differences by seed and
+means keyed by omitted seed. The source digest identifies the analysis bytes.
+Use `sh audit_public.sh` to verify the full file manifest and replay records.
 
 ### Test the audit commands on CPU
 
