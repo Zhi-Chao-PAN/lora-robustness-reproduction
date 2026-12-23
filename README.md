@@ -43,29 +43,60 @@ independent mastery.
 
 ## Quick audit (no downloads, training, GPU, or third-party packages)
 
-The public artifact includes aggregate run summaries and analysis outputs. It
-does not include pretrained assets, raw datasets, prediction rows, or weights.
+From the root of a clean checkout, run the same command as CI. It uses a POSIX
+shell, Python 3, and either `sha256sum` or `shasum` with `--strict` support.
 
 ```bash
-python3 verify_public_bundle.py
-python3 verify_public_source_replay.py
-python3 verify_public_upstream_replay.py
-sha256sum -c SHA256SUMS
+sh audit_public.sh
 ```
 
-The first command independently checks the run matrix, corrected-tokenizer
-guards, summary/analysis agreement for the headline MRPC and PAWS metrics,
-publication exclusions, local-path hygiene, and the Markdown links that point
-to local files. The next two commands check the published single-run replay
-records against the archived summary, their audits, and frozen source hashes.
-The upstream-fetch check also compares the local download observation to the
-fixed asset manifest and log, but cannot authenticate the network transfer or
-re-hash unpublished assets. These are audits of included evidence, not retraining.
+The command checks the files listed in `SHA256SUMS` first, then runs the three
+offline audits. It stops on the first failure and exits zero only when all four
+checks pass.
+
+`python3 verify_public_bundle.py` prints the report's coverage matrix as JSON.
+Each group requires one primary run per seed (42, 123, 456).
+
+| Dataset and split | Methods | Epoch budgets | What is checked |
+|---|---|---|---|
+| MRPC train and internal development | head, full, LoRA-r8 | 4, 12 | Each run's train and development scores against the corresponding fields in its archived summary |
+| MRPC official validation | head, full, LoRA-r8 | 4, 12 | 408 rows per run, six per-seed metrics, their means and sample standard deviations |
+| PAWS-Wiki public test | full, LoRA-r8 | 12 | Six metrics per run against the named 8,000-row test summaries and both balanced-accuracy means |
+
+The two rank diagnostics and the deterministic repeat have separate run
+identities. The audit checks the epoch history of every scheduled run. It also
+checks the three same-seed F1 differences for each of the five paired
+comparisons printed in the report. A missing epoch, duplicate seed, or
+mismatched split makes coverage `INCOMPLETE` and the command exits nonzero.
+The affected groups list their verified seeds. No scores are imputed.
+
+The same verifier checks the corrected-tokenizer guards, publication
+exclusions, local paths, and Markdown links. `verify_public_source_replay.py` and
+`verify_public_upstream_replay.py` check the published single-run replay records
+against the archived summary, their audits, and frozen source hashes. The
+upstream-fetch check compares the recorded download to the fixed asset manifest
+and log. These checks establish consistency within the archive. Authenticating
+the original transfer would require evidence beyond the local log. An independent
+training run requires the upstream data, weights, and environment described
+under **Full rerun**.
 
 The detailed report is [reports/研究分析报告.md](reports/研究分析报告.md). JSON values
 used to generate it are in [reports/analysis.json](reports/analysis.json), and
 the per-run aggregate records are under `evidence/`. The exact scope of
 publication-time source and input checks is in [REPRODUCTION_QA.md](REPRODUCTION_QA.md).
+
+### Test the audit commands on CPU
+
+```bash
+python3 -B -m unittest discover -s tests -v
+```
+
+The command tests use tiny synthetic files to check success and verify that a
+bad checksum or failing audit stops the sequence. The PAWS tests use temporary
+copies of the published summaries and analysis. Reordering the six records
+should pass. Swapping balanced accuracy between two seeds should fail and
+identify both runs, even though the method mean stays the same. These synthetic
+changes test the verifier and produce no new experimental measurements.
 
 ## Full rerun
 
@@ -116,6 +147,12 @@ uv pip install --python .venv/bin/python -r requirements-lock.txt
   --analysis ./analysis-replay/analysis.json \
   --out ./analysis-replay/report.md
 ```
+
+The renderer checks the supplied analysis for run, seed, split, and paired
+comparison coverage before creating a final report. The output path must
+be new. For an analysis marked `INCOMPLETE`, use `--allow-incomplete` and a
+new filename to save a labeled progress report. Use `sh audit_public.sh` to
+check the published archive against its frozen evidence and headline values.
 
 Use new output directories as shown. `run_suite.py` refuses an existing runtime
 or export directory and checks the frozen source and asset hashes before

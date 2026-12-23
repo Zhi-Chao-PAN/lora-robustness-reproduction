@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent
 PRIMARY_METHODS = ("head", "full", "lora_r8")
 PRIMARY_EPOCHS = (4, 12)
 PRIMARY_SEEDS = (42, 123, 456)
+REPORT_METRICS = ("accuracy", "binary_f1", "balanced_accuracy", "mcc", "negative_recall", "positive_recall")
 FORBIDDEN_SUFFIXES = {".safetensors", ".bin", ".pt", ".pth", ".parquet", ".npz"}
 ABSOLUTE_PATH = re.compile(
     r"(?:^|[\"'(=:\s])(?:/mnt/|/home/|/tmp/|[A-Za-z]:[\\/](?![\\/]))"
@@ -21,88 +22,383 @@ ABSOLUTE_PATH = re.compile(
 LOCAL_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)|!\[[^\]]*\]\(([^)]+)\)")
 
 
+def unique_keys(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        fields[key] = value
+    return fields
+
+
 def load(relative: str):
-    return json.loads((ROOT / relative).read_text(encoding="utf-8"))
+    return json.loads((ROOT / relative).read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
 
 
-def close(actual: float, expected: float, label: str, errors: list[str]) -> None:
-    if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
-        errors.append(f"{label}: {actual!r} != {expected!r}")
+def check_paired_coverage(pairs, valid_scores, errors):
+    comparisons = [
+        (f"{method}_e12_minus_e4", (method, 12), (method, 4)) for method in PRIMARY_METHODS
+    ] + [
+        (f"lora_r8_minus_full-e{epochs}", ("lora_r8", epochs), ("full", epochs))
+        for epochs in PRIMARY_EPOCHS
+    ]
+    groups = []
+    for name, left, right in comparisons:
+        before = len(errors)
+        rows = pairs.get(name) if isinstance(pairs, dict) else None
+        if not isinstance(rows, dict):
+            rows = {}
+        if set(rows) != {str(seed) for seed in PRIMARY_SEEDS}:
+            errors.append(f"{name} paired seed keys {list(rows)!r}, expected {PRIMARY_SEEDS}")
+        verified = []
+        for seed in PRIMARY_SEEDS:
+            row = rows.get(str(seed))
+            metric = row.get("binary_f1") if isinstance(row, dict) else None
+            difference = metric.get("observed_difference") if isinstance(metric, dict) else None
+            scores = [valid_scores.get(key, {}).get(seed, {}).get("binary_f1") for key in (left, right)]
+            if any(type(x) not in (int, float) or not 0 <= x <= 1 for x in scores):
+                errors.append(f"{name} seed {seed} missing valid paired validation F1 inputs")
+            elif type(difference) not in (int, float) or not -1 <= difference <= 1:
+                errors.append(f"{name} seed {seed} missing or invalid observed F1 difference")
+            elif close(difference, scores[0] - scores[1], f"{name} seed {seed} observed F1 difference", errors):
+                verified.append(seed)
+        groups.append({
+            "comparison": name, "verified_seeds": verified,
+            "status": "COMPLETE" if len(errors) == before else "INCOMPLETE",
+        })
+    return groups
+
+
+def check_validation_aggregate(group, scores_by_seed, label, errors):
+    if not isinstance(group, dict):
+        errors.append(f"{label} missing or invalid validation aggregate")
+        return []
+    verified = set(scores_by_seed)
+    expected_keys = {str(seed) for seed in PRIMARY_SEEDS}
+    for metric in REPORT_METRICS:
+        field = f"{label} validation {metric}"
+        entry = group.get(metric)
+        per_seed = entry.get("per_seed") if isinstance(entry, dict) else None
+        if not isinstance(per_seed, dict):
+            errors.append(f"{field} is missing per_seed scores")
+            verified.clear()
+            continue
+        if set(per_seed) != expected_keys:
+            errors.append(f"{field} per_seed keys {list(per_seed)}, expected {sorted(expected_keys)}")
+
+        values = []
+        for seed, metrics in scores_by_seed.items():
+            source, reported = metrics.get(metric), per_seed.get(str(seed))
+            lower = -1 if metric == "mcc" else 0
+            if any(type(v) not in (int, float) or not lower <= v <= 1 for v in (source, reported)):
+                errors.append(f"{field} missing or invalid score for seed {seed}")
+                verified.discard(seed)
+            elif not close(reported, source, f"{field} seed {seed}", errors):
+                verified.discard(seed)
+            else:
+                values.append(source)
+
+        if len(values) == len(PRIMARY_SEEDS) and set(per_seed) == expected_keys:
+            for stat, expected in (("mean", statistics.mean(values)), ("sd", statistics.stdev(values))):
+                value = entry.get(stat)
+                if type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max:
+                    close(value, expected, f"{field} {stat}", errors)
+                else:
+                    errors.append(f"{field} missing or invalid {stat}")
+    return sorted(verified)
+
+
+def close(actual: float, expected: float, label: str, errors: list[str]) -> bool:
+    if math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
+        return True
+    errors.append(f"{label}: {actual!r} != {expected!r}")
+    return False
+
+
+def check_paws_coverage(paws, errors: list[str], *, verify_archive=True) -> list[dict]:
+    methods = ("full", "lora_r8")
+    by_name = {f"{m}-e12-seed{s}": [] for m in methods for s in PRIMARY_SEEDS}
+    initial_errors = len(errors)
+    if not isinstance(paws, dict):
+        paws = {}
+    if paws.get("status") != "COMPLETE" or paws.get("missing_runs") or paws.get("failed_runs"):
+        errors.append("PAWS analysis reports incomplete results")
+    if paws.get("test_rows") != 8000:
+        errors.append("PAWS analysis test row count differs from 8000")
+    records = paws.get("records")
+    if not isinstance(records, list):
+        errors.append("missing or invalid PAWS analysis records")
+        records = []
+    for record in records:
+        name = record.get("name") if isinstance(record, dict) else None
+        if isinstance(name, str) and name in by_name:
+            by_name[name].append(record)
+        else:
+            errors.append(f"unexpected PAWS analysis run: {name!r}")
+    if verify_archive:
+        expected_files = {f"{name}-summary.json" for name in by_name}
+        for path in sorted((ROOT / "evidence/stress").glob("*-summary.json")):
+            if path.name not in expected_files:
+                errors.append(f"unexpected PAWS stress summary: {path.name}")
+    matrix_ok = len(errors) == initial_errors
+
+    groups = []
+    for method in methods:
+        scores = {}
+        for seed in PRIMARY_SEEDS:
+            name = f"{method}-e12-seed{seed}"
+            matches = by_name[name]
+            if len(matches) != 1:
+                problem = "duplicate" if matches else "missing"
+                errors.append(f"{problem} PAWS analysis run: {name}")
+                continue
+            record = matches[0]
+            run_errors = len(errors)
+            archived = None
+            if verify_archive:
+                summary = read_artifact(f"evidence/stress/{name}-summary.json", errors)
+                if not isinstance(summary, dict):
+                    errors.append(f"missing or invalid PAWS stress summary: {name}")
+                    continue
+                if (summary.get("run"), summary.get("method"), summary.get("seed")) != (name, method, seed):
+                    errors.append(f"PAWS stress summary run identity differs: {name}")
+                if summary.get("split") != "PAWS-Wiki labeled_final public test" or summary.get("rows") != 8000:
+                    errors.append(f"PAWS stress summary test split or row count differs: {name}")
+                if summary.get("status") != "COMPLETE" or summary.get("no_paws_training") is not True:
+                    errors.append(f"PAWS stress summary incomplete or training exclusion missing: {name}")
+                archived = summary.get("metrics")
+                if not isinstance(archived, dict):
+                    errors.append(f"missing PAWS stress summary metrics: {name}")
+                    continue
+            else:
+                checks = record.get("checks")
+                if (not isinstance(checks, dict) or checks.get("rows") != 8000
+                        or checks.get("expected_rows") != 8000 or checks.get("no_training_declared") is not True
+                        or checks.get("checkpoint_locked_selection") is not True):
+                    errors.append(f"incomplete PAWS analysis checks: {name}")
+            reported = record.get("metrics")
+            if not isinstance(reported, dict):
+                errors.append(f"missing PAWS metrics: {name}")
+                continue
+            if record.get("passed") is not True or reported.get("n") != 8000:
+                errors.append(f"PAWS analysis run did not pass or test row count differs: {name}")
+            for metric in REPORT_METRICS:
+                actual = reported.get(metric)
+                values = (actual,) if archived is None else (actual, archived.get(metric))
+                lower = -1 if metric == "mcc" else 0
+                if any(type(x) not in (int, float) or not lower <= x <= 1 for x in values):
+                    errors.append(f"invalid PAWS {metric}: {name}")
+                elif archived is not None:
+                    close(actual, archived[metric], f"{name} PAWS {metric} (analysis vs summary)", errors)
+            if len(errors) == run_errors:
+                scores[seed] = (archived if archived is not None else reported)["balanced_accuracy"]
+
+        complete = matrix_ok and len(scores) == len(PRIMARY_SEEDS)
+        if complete and verify_archive:
+            headline = {"full": 0.5003029092806132, "lora_r8": 0.5009418400666029}[method]
+            complete = close(statistics.mean(scores.values()), headline, f"{method} PAWS mean balanced accuracy", errors)
+        groups.append({
+            "dataset": "PAWS-Wiki", "split": "test", "method": method, "epochs": 12,
+            "verified_seeds": list(scores), "status": "COMPLETE" if complete else "INCOMPLETE",
+        })
+    return groups
+
+
+def read_artifact(relative, errors):
+    try:
+        return load(relative)
+    except (OSError, ValueError) as exc:
+        errors.append(f"cannot read {relative}: {exc}")
+        return None
+
+
+def index_runs(rows, field, expected, label, errors):
+    """Only unique expected names can contribute a run to a report group."""
+    if not isinstance(rows, list):
+        errors.append(f"missing or invalid {label}")
+        return {}
+    index = {}
+    for row in rows:
+        name = row.get(field) if isinstance(row, dict) else None
+        if not isinstance(name, str) or name not in expected:
+            errors.append(f"unexpected {label} run: {name!r}")
+        elif name in index:
+            errors.append(f"duplicate {label} run: {name}")
+            index[name] = None
+        else:
+            index[name] = row
+    for name in sorted(expected.keys() - index.keys()):
+        errors.append(f"missing {label} run: {name}")
+    return {name: row for name, row in index.items() if row is not None}
+
+
+def check_run(name, config, record, summary, errors):
+    method, epochs, seed, kind = config
+    identity = ("method", "epochs", "seed")
+    embedded = record.get("summary")
+    if not isinstance(embedded, dict):
+        errors.append(f"missing analysis run summary: {name}")
+        return False
+    before = len(errors)
+    for label, row in (("record", record), ("embedded summary", embedded), ("summary", summary)):
+        if tuple(row.get(k) for k in identity) != (method, epochs, seed):
+            errors.append(f"{name} {label} has a different method, epoch budget or seed")
+    if record.get("kind") != kind or record.get("valid") is not True:
+        errors.append(f"{name} analysis run has the wrong kind or is invalid")
+    if any(row.get("status") != "COMPLETE" for row in (summary, embedded)):
+        errors.append(f"incomplete run: {name}")
+    if summary.get("correct_tokenizer_guard_passed") is not True or summary.get("test_evaluated") is not False:
+        errors.append(f"{name} tokenizer guard or MRPC test exclusion failed")
+    expected_epochs = list(range(1, epochs + 1))
+    selection = record.get("selection_check")
+    if not isinstance(selection, dict) or selection.get("history_epochs") != expected_epochs:
+        errors.append(f"{name} incomplete or incorrect epoch history (expected 1 through {epochs})")
+    if (summary.get("selected_epoch") not in expected_epochs
+            or embedded.get("selected_epoch") != summary.get("selected_epoch")):
+        errors.append(f"{name} invalid or inconsistent selected epoch")
+    return len(errors) == before
+
+
+def check_mrpc_splits(name, record, summary, errors):
+    splits = {}
+    for split, field in (("train", "selected_model_training_metrics"),
+                         ("internal_dev", "selected_internal_dev"), ("validation", "metrics")):
+        reported = record.get("metrics") if split == "validation" else record["summary"].get(field)
+        archived = summary.get(field)
+        before = len(errors)
+        if split == "validation":
+            if summary.get("validation_rows") != 408 or not isinstance(reported, dict) or reported.get("n") != 408:
+                errors.append(f"{name} validation split requires 408 rows")
+        if not isinstance(reported, dict) or not isinstance(archived, dict):
+            errors.append(f"{name} missing {split} metrics")
+            continue
+        for metric in ("binary_f1", "accuracy"):
+            left, right = reported.get(metric), archived.get(metric)
+            if any(type(v) not in (int, float) or not 0 <= v <= 1 for v in (left, right)):
+                errors.append(f"{name} missing or invalid {split} {metric}")
+            else:
+                close(left, right, f"{name} {split} {metric}", errors)
+        if len(errors) == before:
+            splits[split] = reported
+    return splits
+
+
+def check_mrpc_coverage(analysis, errors, *, verify_archive):
+    expected = {f"{m}-e{e}-seed{s}": (m, e, s, "primary")
+                for m in PRIMARY_METHODS for e in PRIMARY_EPOCHS for s in PRIMARY_SEEDS}
+    expected.update({
+        "lora_r2-e12-seed42": ("lora_r2", 12, 42, "diagnostic"),
+        "lora_r16-e12-seed42": ("lora_r16", 12, 42, "diagnostic"),
+        "lora_r8-e4-seed42-repeat": ("lora_r8", 4, 42, "repeat"),
+    })
+    progress_by_run = {}
+    if verify_archive:
+        progress = read_artifact("evidence/suite_progress.json", errors)
+        progress_by_run = index_runs(progress, "run", expected, "suite progress", errors)
+    records = index_runs(analysis.get("records"), "name", expected, "analysis", errors)
+    sources = {}
+    summary_count = 0
+    for name, config in expected.items():
+        record = records.get(name)
+        summary = record.get("summary") if record is not None else None
+        if verify_archive:
+            summary = read_artifact(f"evidence/runs/{name}/summary.json", errors)
+            if not isinstance(summary, dict):
+                errors.append(f"missing or invalid run summary: {name}")
+                continue
+            summary_count += 1
+            if name not in progress_by_run:
+                continue
+            if progress_by_run[name].get("status") != "COMPLETE":
+                errors.append(f"incomplete suite progress: {name}")
+                continue
+            history = read_artifact(f"evidence/runs/{name}/history.json", errors)
+            epochs = config[1]
+            if (not isinstance(history, list) or len(history) != epochs or
+                    [r.get("epoch") for r in history if isinstance(r, dict)] != list(range(1, epochs + 1))):
+                errors.append(f"{name} incomplete or incorrect epoch history (expected 1 through {epochs})")
+                continue
+        if record is None:
+            continue
+        if check_run(name, config, record, summary, errors) and config[3] == "primary":
+            sources[config[:3]] = check_mrpc_splits(name, record, summary, errors)
+
+    if analysis.get("analysis_status") != "COMPLETE" or analysis.get("missing_runs") or analysis.get("problems"):
+        errors.append("analysis declares incomplete results")
+    repeat = analysis.get("repeat_consistency")
+    if not isinstance(repeat, dict) or repeat.get("status") != "PASS":
+        errors.append("analysis reports an incomplete deterministic repeat")
+    if analysis.get("expected_runs") != len(expected) or analysis.get("found_runs") != len(records):
+        errors.append("analysis run counts disagree with the verified matrix")
+
+    aggregates = analysis.get("aggregates_complete_three_seed_only")
+    if not isinstance(aggregates, dict):
+        errors.append("missing or invalid MRPC validation aggregates")
+        aggregates = {}
+    extra = aggregates.keys() - {f"{m}-e{e}" for m in PRIMARY_METHODS for e in PRIMARY_EPOCHS}
+    if extra:
+        errors.append(f"unexpected MRPC validation aggregates: {sorted(extra)}")
+    headlines = {"full-e12": 0.9081034721173129, "lora_r8-e12": 0.9073889667558408}
+    matrix = []
+    valid_scores = {}
+    # The report groups valid primary records by their metadata, independently of their names.
+    rows = analysis.get("records")
+    if not isinstance(rows, list):
+        rows = []
+    primary = [r for r in rows if isinstance(r, dict) and r.get("valid") and r.get("kind") == "primary"]
+    for method in PRIMARY_METHODS:
+        for epochs in PRIMARY_EPOCHS:
+            label = f"{method}-e{epochs}"
+            assigned = [r.get("seed") for r in primary if r.get("method") == method and r.get("epochs") == epochs]
+            group_ok = len(assigned) == len(PRIMARY_SEEDS) and all(assigned.count(s) == 1 for s in PRIMARY_SEEDS)
+            if not group_ok:
+                errors.append(f"{label} primary analysis seeds {assigned}, expected one each of {PRIMARY_SEEDS}")
+            for split in ("train", "internal_dev", "validation"):
+                scores = {seed: sources[method, epochs, seed][split] for seed in PRIMARY_SEEDS
+                          if assigned.count(seed) == 1 and split in sources.get((method, epochs, seed), {})}
+                verified = list(scores)
+                before = len(errors)
+                if split == "validation":
+                    valid_scores[method, epochs] = scores
+                    verified = check_validation_aggregate(aggregates.get(label), scores, label, errors)
+                    if verify_archive and label in headlines and group_ok and len(verified) == len(PRIMARY_SEEDS):
+                        close(statistics.mean(s["binary_f1"] for s in scores.values()),
+                              headlines[label], f"{label} headline F1", errors)
+                complete = group_ok and len(verified) == len(PRIMARY_SEEDS) and len(errors) == before
+                matrix.append({"dataset": "MRPC", "split": split, "method": method, "epochs": epochs,
+                               "verified_seeds": verified, "status": "COMPLETE" if complete else "INCOMPLETE"})
+    pairs = check_paired_coverage(analysis.get("paired_seed_bootstrap_conditional"), valid_scores, errors)
+    return matrix, pairs, len(progress_by_run), summary_count
+
+
+def check_report_coverage(analysis, errors, *, verify_archive):
+    """Check the supplied analysis. The public audit also verifies the frozen archive."""
+    mrpc, pairs, run_count, summary_count = check_mrpc_coverage(analysis, errors, verify_archive=verify_archive)
+    paws = check_paws_coverage(analysis.get("paws"), errors, verify_archive=verify_archive)
+    coverage = {"status": "INCOMPLETE" if errors else "COMPLETE", "expected_seeds": list(PRIMARY_SEEDS),
+                "matrix": mrpc + paws, "paired_f1": pairs}
+    if not verify_archive:
+        return coverage, {}
+    checks = {
+        "run_matrix": run_count,
+        "run_summaries": summary_count,
+        "stress_summaries": sum(len(row["verified_seeds"]) for row in paws),
+        "headline_metrics_recomputed": sum(
+            row["status"] == "COMPLETE" for row in mrpc + paws
+            if row["split"] in ("validation", "test") and row["epochs"] == 12
+            and row["method"] in ("full", "lora_r8")
+        ),
+    }
+    return coverage, checks
 
 
 def main() -> int:
     errors: list[str] = []
-    analysis = load("reports/analysis.json")
-    progress = load("evidence/suite_progress.json")
-
-    expected_primary = {
-        f"{method}-e{epochs}-seed{seed}"
-        for method in PRIMARY_METHODS
-        for epochs in PRIMARY_EPOCHS
-        for seed in PRIMARY_SEEDS
-    }
-    expected_extra = {
-        "lora_r2-e12-seed42",
-        "lora_r16-e12-seed42",
-        "lora_r8-e4-seed42-repeat",
-    }
-    progress_names = {row["run"] for row in progress}
-    if progress_names != expected_primary | expected_extra:
-        errors.append("suite_progress.json does not contain the expected 21-run matrix")
-    if any(row.get("status") != "COMPLETE" for row in progress):
-        errors.append("one or more suite progress rows are incomplete")
-
-    summaries = {}
-    for name in sorted(progress_names):
-        path = ROOT / "evidence" / "runs" / name / "summary.json"
-        if not path.is_file():
-            errors.append(f"missing run summary: {name}")
-            continue
-        row = json.loads(path.read_text(encoding="utf-8"))
-        summaries[name] = row
-        if row.get("status") != "COMPLETE":
-            errors.append(f"incomplete run summary: {name}")
-        if row.get("correct_tokenizer_guard_passed") is not True:
-            errors.append(f"corrected-tokenizer guard absent or false: {name}")
-        if row.get("test_evaluated") is not False:
-            errors.append(f"unexpected MRPC test evaluation: {name}")
-
-    aggregates = analysis["aggregates_complete_three_seed_only"]
-    for method in PRIMARY_METHODS:
-        for epochs in PRIMARY_EPOCHS:
-            key = f"{method}-e{epochs}"
-            values = [
-                summaries[f"{key}-seed{seed}"]["metrics"]["binary_f1"]
-                for seed in PRIMARY_SEEDS
-                if f"{key}-seed{seed}" in summaries
-            ]
-            if len(values) == 3:
-                close(statistics.mean(values), aggregates[key]["binary_f1"]["mean"], f"{key} mean F1", errors)
-
-    headline = {
-        "full-e12": 0.9081034721173129,
-        "lora_r8-e12": 0.9073889667558408,
-    }
-    for key, expected in headline.items():
-        close(aggregates[key]["binary_f1"]["mean"], expected, f"headline {key}", errors)
-
-    stress_groups: dict[str, list[float]] = {"full": [], "lora_r8": []}
-    for method in stress_groups:
-        for seed in PRIMARY_SEEDS:
-            relative = f"evidence/stress/{method}-e12-seed{seed}-summary.json"
-            row = load(relative)
-            if row.get("status") != "COMPLETE" or row.get("rows") != 8000:
-                errors.append(f"bad stress summary: {relative}")
-            if row.get("no_paws_training") is not True:
-                errors.append(f"PAWS training exclusion missing: {relative}")
-            stress_groups[method].append(row["metrics"]["balanced_accuracy"])
-    close(statistics.mean(stress_groups["full"]), 0.5003029092806132, "full PAWS mean balanced accuracy", errors)
-    close(statistics.mean(stress_groups["lora_r8"]), 0.5009418400666029, "LoRA PAWS mean balanced accuracy", errors)
-
-    if analysis.get("expected_runs") != 21 or analysis.get("found_runs") != 21:
-        errors.append("analysis does not report 21/21 runs")
-    if analysis.get("missing_runs") or analysis.get("problems"):
-        errors.append("analysis reports missing runs or problems")
+    analysis = read_artifact("reports/analysis.json", errors)
+    if not isinstance(analysis, dict):
+        errors.append("missing or invalid report analysis")
+        analysis = {}
+    coverage, checks = check_report_coverage(analysis, errors, verify_archive=True)
 
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.name in {"SHA256SUMS", Path(__file__).name}:
@@ -133,14 +429,12 @@ def main() -> int:
     print(json.dumps({
         "status": status,
         "checks": {
-            "run_matrix": len(progress_names),
-            "run_summaries": len(summaries),
-            "stress_summaries": sum(len(v) for v in stress_groups.values()),
-            "headline_metrics_recomputed": 4,
+            **checks,
             "publication_exclusions_checked": True,
             "local_paths_checked": True,
             "local_markdown_links_checked": True,
         },
+        "coverage": coverage,
         "errors": errors,
         "scope": "Included aggregate evidence only; no raw-prediction audit, model loading, or retraining.",
     }, indent=2))

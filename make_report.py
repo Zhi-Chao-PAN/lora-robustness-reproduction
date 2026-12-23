@@ -4,15 +4,33 @@ import json
 from pathlib import Path
 import statistics
 
+from verify_public_bundle import check_report_coverage, unique_keys
+
 
 def mean(xs): return statistics.mean(xs)
 def sd(xs): return statistics.stdev(xs) if len(xs)>1 else 0.0
 def fmt(x): return f'{x:.4f}'
 def cell(obj): return f"{obj['mean']:.4f} ± {obj['sd']:.4f}"
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--analysis',type=Path,required=True);p.add_argument('--out',type=Path,required=True);p.add_argument('--allow-incomplete',action='store_true');a=p.parse_args()
-    x=json.loads(a.analysis.read_text());complete=x['analysis_status']=='COMPLETE'
-    if not complete and not a.allow_incomplete:raise SystemExit('Refusing a final report: independent analysis is incomplete.')
+    p = argparse.ArgumentParser()
+    p.add_argument('--analysis', type=Path, required=True)
+    p.add_argument('--out', type=Path, required=True, help='New Markdown output file')
+    p.add_argument('--allow-incomplete', action='store_true',
+                   help='Allow a progress report for an analysis marked INCOMPLETE')
+    a = p.parse_args()
+    try:
+        x = json.loads(a.analysis.read_text(encoding='utf-8'), object_pairs_hook=unique_keys)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'Cannot read analysis: {exc}')
+    status = x.get('analysis_status') if isinstance(x, dict) else None
+    complete = status == 'COMPLETE'
+    if complete:
+        errors = []
+        check_report_coverage(x, errors, verify_archive=False)
+        if errors:
+            raise SystemExit('Refusing a final report: incomplete coverage.\n' + '\n'.join(errors))
+    elif status != 'INCOMPLETE' or not a.allow_incomplete:
+        raise SystemExit('Refusing a final report: independent analysis is incomplete.')
     records=[r for r in x['records'] if r.get('valid')];primary=[r for r in records if r['kind']=='primary'];ag=x['aggregates_complete_three_seed_only'];pairs=x['paired_seed_bootstrap_conditional']
     outcome=''
     if complete:
@@ -92,6 +110,12 @@ def main():
     f"原始研究归档发现 {x['found_runs']}/21 个运行，缺失 {len(x['missing_runs'])}，独立校验问题 {len(x['problems'])}。训练前冻结协议、源码、依赖和资产哈希；原始归档保存每次734条dev与408条validation预测、训练损失、选优记录、恢复一致性、小权重与层级更新谱，并在运行环境核对 full 权重 SHA。公开仓库仅保留汇总记录和哈希，不分发预测或权重。",'',
     '公开轻量复核运行 `verify_public_bundle.py`：核对汇总证据与主结论，不加载模型。严格分析须先完整复跑，再运行 `analyze_results.py` 并提供固定资产、逐行预测与运行时权重；完整重训入口是 `run_suite.py`。报告从 analysis.json 自动构建，没有填补缺失结果。','',
     '局限集中在：一个骨干和两个公开英文句对数据集，三个训练种子，单一内部划分，各方法固定但未等预算充分调优的学习率，以及单个 PAWS 压力集。本轮由 AI 辅助实现、执行与分析；该交付不证明任何个人在无辅助条件下的独立掌握程度。']
-    a.out.write_text('\n'.join(lines)+'\n');print(a.out)
+    markdown = '\n'.join(lines) + '\n'
+    try:
+        with a.out.open('x', encoding='utf-8', newline='\n') as report:
+            report.write(markdown)
+    except FileExistsError:
+        raise SystemExit(f'Output already exists. Choose a new report path: {a.out}')
+    print(a.out)
 
 if __name__=='__main__':main()

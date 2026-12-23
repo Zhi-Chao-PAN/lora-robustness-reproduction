@@ -16,11 +16,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: Verify published file hashes
-        run: sha256sum -c SHA256SUMS
-      - name: Recompute public aggregate checks
-        run: python verify_public_bundle.py
-      - name: Verify post-release source replay records
-        run: python verify_public_source_replay.py
-      - name: Verify upstream-fetch single-run replay records
-        run: python verify_public_upstream_replay.py
+      - name: Audit the public archive
+        run: sh audit_public.sh
+      - name: Run offline audit regression tests
+        run: python3 -B -m unittest discover -s tests -v

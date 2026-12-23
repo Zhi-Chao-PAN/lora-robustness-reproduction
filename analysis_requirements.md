@@ -14,6 +14,8 @@
 .venv/bin/python make_report.py --analysis analysis_replay/analysis.json --out analysis_replay/研究分析报告.md
 ```
 
+正式渲染会核对传入分析的运行、种子、数据切分和配对覆盖，再创建新的 Markdown 文件。若分析标记为 `INCOMPLETE`，可用 `--allow-incomplete` 和新文件名保存带有未完成标记的进度报告。使用 `sh audit_public.sh` 可另行核对已发布归档的文件和历史数值。
+
 分析要求18个主配置、2个rank诊断、1次从头重复和6个PAWS压力结果齐全。每个训练目录保存734行dev与408行validation；每个压力目录8000行，source列为 `id`，不使用dataframe行号替代。`experiments_replay/stress/locked_model_selection.json` 必须对应MRPC内部dev已选checkpoint。缺失或不一致均标 `INCOMPLETE`，正式报告入口拒绝生成结论。
 
 分析逐条重算标签/argmax/混淆矩阵与指标，检查冻结前源码、资产字节、协议、选优、恢复与所有原始权重。公开仓库不分发任何 checkpoint 或逐行预测；只运行轻量审阅时必须接受其较窄的核验范围，不能把摘要里的 SHA 说成自己已经读过权重字节。
